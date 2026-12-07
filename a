@@ -1,0 +1,299 @@
+// ==UserScript==
+// @name         FootLife 訓練點數調整器
+// @namespace    https://football.bearledger.app
+// @version      1.4
+// @description  自由調整訓練點數、可選堂數、降低疲勞、能力成長等（可拖動面板）
+// @author       You
+// @match        https://football.bearledger.app/*
+// @match        https://*.bearledger.app/*
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ========== 可自行調整的預設值 ==========
+  const CONFIG = {
+    defaultPool: 50,          // 預設給的訓練/分配點數
+    forceTrainSlots: 6,       // 強制可選訓練堂數（原本通常是 3~4）
+    boostAbility: false,      // 是否自動小幅提升能力（建議關掉）
+    boostAmount: 1,           // 每次提升的數值
+    defaultFatigue: 10,       // 降低疲勞時設定的數值（0 = 完全恢復）
+    autoSave: true,           // 修改後是否自動存檔
+  };
+
+  // ========== 工具函式 ==========
+  function toast(msg, duration = 2500) {
+    const el = document.createElement('div');
+    el.textContent = msg;
+    el.style.cssText = `
+      position: fixed; top: 20px; right: 20px; z-index: 999999;
+      background: #1a1a2e; color: #eee; padding: 12px 18px;
+      border-radius: 8px; font-size: 14px; box-shadow: 0 4px 12px rgba(0,0,0,.4);
+      border: 1px solid #4a4a6a; max-width: 280px;
+    `;
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), duration);
+  }
+
+  function safeSave() {
+    try {
+      if (typeof saveGame === 'function') {
+        saveGame();
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function refreshBoard() {
+    try {
+      if (typeof board === 'function') board();
+    } catch (e) {}
+  }
+
+  // ========== 核心功能 ==========
+  function setPool(amount) {
+    if (typeof S === 'undefined' || !S) {
+      toast('目前沒有進行中的生涯，請先開始或載入存檔');
+      return;
+    }
+    S.pool = Number(amount) || 0;
+    toast(`訓練點數 (S.pool) 已設為 ${S.pool}`);
+    if (CONFIG.autoSave) safeSave();
+    refreshBoard();
+  }
+
+  function setFatigue(value) {
+    if (typeof S === 'undefined' || !S) {
+      toast('目前沒有進行中的生涯，請先開始或載入存檔');
+      return;
+    }
+    const old = S.fatigue ?? 20;
+    S.fatigue = Math.max(0, Math.min(100, Number(value)));
+    toast(`疲勞已從 ${old} 降至 ${S.fatigue}`);
+    if (CONFIG.autoSave) safeSave();
+    refreshBoard();
+  }
+
+  function forceMoreTrainSlots() {
+    if (typeof training !== 'function') {
+      toast('找不到 training 函式');
+      return;
+    }
+
+    if (window.__fl_train_patched) {
+      toast('訓練堂數已強制開放（重新整理後需再執行一次）');
+      return;
+    }
+
+    const original = training;
+    training = function (...args) {
+      const result = original.apply(this, args);
+
+      const origTrainUI = trainUI;
+      if (!window.__fl_trainUI_patched) {
+        trainUI = function (courses, slots, callback) {
+          const forcedSlots = CONFIG.forceTrainSlots;
+          toast(`訓練堂數已強制設為 ${forcedSlots} 堂`);
+          return origTrainUI.call(this, courses, forcedSlots, callback);
+        };
+        window.__fl_trainUI_patched = true;
+      }
+
+      return result;
+    };
+
+    window.__fl_train_patched = true;
+    toast(`已啟用強制 ${CONFIG.forceTrainSlots} 堂訓練（下次進入訓練時生效）`);
+  }
+
+  function addAbility(amount = 1) {
+    if (typeof S === 'undefined' || !S || !S.ab) {
+      toast('目前沒有球員資料');
+      return;
+    }
+    Object.keys(S.ab).forEach(k => {
+      S.ab[k] = Math.min(99, (S.ab[k] || 0) + amount);
+    });
+    toast(`所有能力 +${amount}`);
+    if (CONFIG.autoSave) safeSave();
+    refreshBoard();
+  }
+
+  function showStatus() {
+    if (typeof S === 'undefined' || !S) {
+      toast('目前沒有進行中的生涯');
+      return;
+    }
+    console.log('===== FootLife 狀態 =====');
+    console.log('年齡:', S.age, '年份:', S.year);
+    console.log('目前 pool (訓練點數):', S.pool);
+    console.log('目前疲勞 (fatigue):', S.fatigue ?? '(預設約20)');
+    console.log('能力:', S.ab);
+    console.log('潛力:', S.pot);
+    toast(`年齡 ${S.age}｜點數 ${S.pool ?? 0}｜疲勞 ${S.fatigue ?? 20}（詳情看 Console）`);
+  }
+
+  // ========== 拖動功能 ==========
+  function makeDraggable(panel, handle) {
+    let isDragging = false;
+    let startX, startY, initialLeft, initialTop;
+
+    handle.style.cursor = 'move';
+    handle.style.userSelect = 'none';
+
+    handle.addEventListener('mousedown', (e) => {
+      // 避免點到關閉按鈕時開始拖動
+      if (e.target.id === 'fl-close') return;
+
+      isDragging = true;
+      startX = e.clientX;
+      startY = e.clientY;
+
+      const rect = panel.getBoundingClientRect();
+      initialLeft = rect.left;
+      initialTop = rect.top;
+
+      // 轉成 left/top 定位，方便拖動
+      panel.style.right = 'auto';
+      panel.style.bottom = 'auto';
+      panel.style.left = initialLeft + 'px';
+      panel.style.top = initialTop + 'px';
+
+      e.preventDefault();
+    });
+
+    document.addEventListener('mousemove', (e) => {
+      if (!isDragging) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      panel.style.left = (initialLeft + dx) + 'px';
+      panel.style.top = (initialTop + dy) + 'px';
+    });
+
+    document.addEventListener('mouseup', () => {
+      isDragging = false;
+    });
+  }
+
+  // ========== 建立控制面板 ==========
+  function createPanel() {
+    if (document.getElementById('fl-cheat-panel')) return;
+
+    const panel = document.createElement('div');
+    panel.id = 'fl-cheat-panel';
+    panel.style.cssText = `
+      position: fixed; bottom: 20px; right: 20px; z-index: 999998;
+      background: #16162a; border: 1px solid #3a3a5a; border-radius: 12px;
+      padding: 14px; width: 250px; font-family: system-ui, sans-serif;
+      box-shadow: 0 8px 24px rgba(0,0,0,.5); color: #e0e0e0; font-size: 13px;
+    `;
+
+    panel.innerHTML = `
+      <div id="fl-titlebar" style="font-weight:600; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; padding-bottom:6px; border-bottom:1px solid #2a2a4a;">
+        <span>FootLife 調整器</span>
+        <button id="fl-close" style="background:none;border:none;color:#aaa;cursor:pointer;font-size:16px;line-height:1;">×</button>
+      </div>
+
+      <div style="margin-bottom:8px;">
+        <label>訓練點數 (pool)</label>
+        <div style="display:flex; gap:6px; margin-top:4px;">
+          <input id="fl-pool" type="number" value="${CONFIG.defaultPool}" min="0" max="9999"
+            style="flex:1; padding:6px 8px; border-radius:6px; border:1px solid #444; background:#0f0f1a; color:#fff;">
+          <button id="fl-set-pool" style="padding:6px 12px; border-radius:6px; border:none; background:#4a6cf7; color:#fff; cursor:pointer;">設定</button>
+        </div>
+      </div>
+
+      <div style="margin-bottom:8px;">
+        <label>疲勞值 (0 = 完全恢復)</label>
+        <div style="display:flex; gap:6px; margin-top:4px;">
+          <input id="fl-fatigue" type="number" value="${CONFIG.defaultFatigue}" min="0" max="100"
+            style="flex:1; padding:6px 8px; border-radius:6px; border:1px solid #444; background:#0f0f1a; color:#fff;">
+          <button id="fl-set-fatigue" style="padding:6px 12px; border-radius:6px; border:none; background:#2a9d8f; color:#fff; cursor:pointer;">降低</button>
+        </div>
+      </div>
+
+      <div style="display:flex; flex-direction:column; gap:6px; margin-top:10px;">
+        <button id="fl-force-slots" style="padding:8px; border-radius:6px; border:none; background:#2a9d8f; color:#fff; cursor:pointer;">
+          強制 ${CONFIG.forceTrainSlots} 堂訓練
+        </button>
+        <button id="fl-add-ability" style="padding:8px; border-radius:6px; border:none; background:#e76f51; color:#fff; cursor:pointer;">
+          所有能力 +${CONFIG.boostAmount}
+        </button>
+        <button id="fl-status" style="padding:8px; border-radius:6px; border:none; background:#333; color:#ddd; cursor:pointer;">
+          查看目前狀態
+        </button>
+      </div>
+
+      <div style="margin-top:10px; font-size:11px; color:#888; line-height:1.4;">
+        按住標題列可拖動面板<br>
+        快捷鍵：Shift+1 開關面板　Alt+P 設點數　Alt+F 降疲勞
+      </div>
+    `;
+
+    document.body.appendChild(panel);
+
+    // 啟用拖動（用標題列當把手）
+    const titlebar = document.getElementById('fl-titlebar');
+    makeDraggable(panel, titlebar);
+
+    // 事件綁定
+    document.getElementById('fl-close').onclick = () => panel.remove();
+    document.getElementById('fl-set-pool').onclick = () => {
+      const val = document.getElementById('fl-pool').value;
+      setPool(val);
+    };
+    document.getElementById('fl-set-fatigue').onclick = () => {
+      const val = document.getElementById('fl-fatigue').value;
+      setFatigue(val);
+    };
+    document.getElementById('fl-force-slots').onclick = forceMoreTrainSlots;
+    document.getElementById('fl-add-ability').onclick = () => addAbility(CONFIG.boostAmount);
+    document.getElementById('fl-status').onclick = showStatus;
+  }
+
+  function togglePanel() {
+    const existing = document.getElementById('fl-cheat-panel');
+    if (existing) {
+      existing.remove();
+    } else {
+      createPanel();
+    }
+  }
+
+  // ========== 快捷鍵 ==========
+  document.addEventListener('keydown', (e) => {
+    // Shift + 1 開關面板
+    if (e.shiftKey && e.key === '!') {   // Shift+1 在大多數鍵盤會變成 !
+      e.preventDefault();
+      togglePanel();
+    }
+    // 有些環境直接偵測 key === '1' + shiftKey
+    if (e.shiftKey && e.code === 'Digit1') {
+      e.preventDefault();
+      togglePanel();
+    }
+
+    // Alt + P 快速設定預設點數
+    if (e.altKey && e.key.toLowerCase() === 'p') {
+      e.preventDefault();
+      setPool(CONFIG.defaultPool);
+    }
+    // Alt + F 快速降低疲勞
+    if (e.altKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      setFatigue(CONFIG.defaultFatigue);
+    }
+  });
+
+  // ========== 啟動 ==========
+  setTimeout(() => {
+    createPanel();
+    console.log('%c[FootLife 調整器] v1.4 已載入', 'color:#4a6cf7; font-weight:bold');
+    console.log('快捷鍵：Shift + 1 開關面板｜Alt + P 設點數｜Alt + F 降低疲勞');
+    console.log('提示：按住標題列可拖動面板位置');
+  }, 1500);
+
+})();
